@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<link rel="manifest" href="manifest.json"><link rel="apple-touch-icon" href="icon-192.png"><meta name="theme-color" content="#0b6e80">
 <title>مغسلتي</title>
+<link rel="manifest" href="manifest.json"><link rel="apple-touch-icon" href="icon-192.png"><meta name="theme-color" content="#0b6e80">
 <meta name="claude:search" content="برنامج عربي لمغسلة ملابس بواجهتين للعامل والإدارة: فواتير، دفع كاش وبنكك، عملاء وديون، منصرفات، إقفال يومي وتقارير. Laundry shop POS and order manager.">
 <style>
 :root{--bg:#f3f6f8;--card:#fff;--tx:#16242c;--mu:#56676f;--ln:#d5dee3;--ac:#0b6e80;--on:#fff;--bad:#b3261e}
@@ -39,10 +39,12 @@ canvas{width:100%;max-width:380px;display:block;margin:0 auto 10px;border:1px so
 <div id="fail" style="max-width:720px;margin:auto;padding:0 10px"></div>
 <main id="main"></main>
 <div id="msg" role="status"></div>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
+<script>window.SUPABASE={url:'https://yzkpdxrxafuobdzoustt.supabase.co',key:'sb_publishable_ZGLNtUK6rL26JpjY6JQiig_q3_j1Fsm'};</script>
 <script>
 const MAXNO=200,OPEN=['قيد التنفيذ','جاهز'],STAT=['قيد التنفيذ','جاهز','تم التسليم','ملغي'];
 const TYPES=['قميص','بنطلون','جلابية','ثوب نسائي','بدلة','عمامة / شال','ملاءة','بطانية','ستارة','أخرى'],SERVS=['غسيل وكي','كي فقط','غسيل فقط'];
-const PREVIEW=!!window.claude,CFG='laundry-fb',OUT='laundry-outbox',SDK='https://www.gstatic.com/firebasejs/13.5.1/';
+const PREVIEW=false,CFG='laundry-sb',OUT='laundry-outbox';
 let role='',tab='',screen=null,S={name:'مغسلتي',phone:'',addr:'',cur:'ج.س',paper:'80',prices:{},urgent:{}};
 let D={orders:[],customers:[],expenses:[],petty:[],closings:[]};
 let store=null,dl=null,ready=false,q='',ost='open',cq='',sel=new Set(),sent=new Set(),offer='',ask='';
@@ -386,89 +388,130 @@ addEventListener('change',e=>{
   if(t.id==='restore'&&t.files[0])t.files[0].text().then(x=>{const d=JSON.parse(x);if(!Array.isArray(d.orders)||!Array.isArray(d.customers))throw 0;restoreData=d;ask='restore';render()}).catch(()=>toast('الملف غير صالح'));
 });
 
-/* ---------- data sources ---------- */
 function refresh(){ if(screen||draft.edit)return; if(tab==='orders')orderList();else if(tab==='cust')custList();else if(['live','reports'].includes(tab))render();else if(tab==='msgs'&&document.activeElement?.id!=='offer')render() }
 function apply(col,docs){
   if(col==='settings'){if(docs[0])S={...S,...docs[0],offer:S.offer}}
   else if(col==='offers'){if(docs[0])S.offer=docs[0].text}
   else D[col]=col==='orders'?docs.map(norm):docs;
 }
-const loaded=new Set();
-function done(col,need){loaded.add(col);if(loaded.size<need)return;const first=!ready;ready=true;net();if(first)render();else refresh()}
-const net=()=>{$('warn').textContent=navigator.onLine?'':'بدون إنترنت: تُحفظ البيانات في الهاتف وتُزامن عند عودته';$('warn').className='mu'};
 const off=t=>{$('warn').textContent=t;$('warn').className='bad'};
-addEventListener('online',net);addEventListener('offline',net);
-const COLS=['settings','offers','customers','orders','petty','closings','expenses'];
-
-async function previewStore(){
-  const db=await claude.use('db');dl=await claude.use('downloads')||{save:async()=>{throw 0}};
-  const mem={};
-  const s={has:async p=>db?(await db.doc(p).get()).exists:p in mem,set:async(p,v)=>{if(db)await db.doc(p).set(v);else mem[p]=v},del:async p=>{if(db)await db.doc(p).delete()},
-    history:async()=>null,all:async c=>D[c]};
-  role='cashier';tab='new';
-  $('who').innerHTML='<button id="role">تبديل الواجهة</button>';
-  const title=()=>$('role').textContent=admin()?'الإدارة ⇄':'العامل ⇄';title();addEventListener('click',()=>title());
-  s.start=()=>{if(!db){ready=true;off('وضع تجريبي: البيانات لن تُحفظ.');return render()}
-    COLS.forEach(c=>db.collection(c).onSnapshot(x=>{if(x.metadata?.fromCache&&!x.docs.length)return;apply(c,x.docs.map(d=>structuredClone(d.data())));done(c,COLS.length)},()=>off('تعذر تحميل البيانات.')))};
-  return s;
-}
-const readConfig=()=>{try{return JSON.parse(localStorage.getItem(CFG))}catch(e){return null}};
-const parseConfig=t=>{const c={};for(const k of['apiKey','authDomain','projectId','appId']){const m=t.match(new RegExp(k+`["']?\\s*:\\s*["']([^"']+)["']`));if(!m)return null;c[k]=m[1]}return c};
+/* ---------- Supabase data source (offline cache + queue) ---------- */
+const TABLES=['settings','offers','customers','orders','petty','closings','expenses'];
+const readConfig=()=>{if(window.SUPABASE?.url&&window.SUPABASE?.key)return window.SUPABASE;try{return JSON.parse(localStorage.getItem(CFG))}catch(e){return null}};
 const gate=h=>{$('nav').innerHTML='';$('warn').textContent='';$('main').innerHTML='<div class="card">'+h+'</div>'};
+function idb(){
+  const open=new Promise((ok,no)=>{const r=indexedDB.open('laundry',1);r.onupgradeneeded=()=>r.result.createObjectStore('kv');r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
+  const run=async(mode,fn)=>{const db=await open;return new Promise((ok,no)=>{const t=db.transaction('kv',mode),r=fn(t.objectStore('kv'));t.oncomplete=()=>ok(r.result);t.onerror=t.onabort=()=>no(t.error)})};
+  return {get:k=>run('readonly',s=>s.get(k)),set:(k,v)=>run('readwrite',s=>s.put(v,k))};
+}
 async function cloudStore(){
   const cfg=readConfig();
-  if(!cfg){gate('<h2>ربط التطبيق (مرة واحدة)</h2><label>الصق firebaseConfig<textarea id="cfg" rows="8" dir="ltr"></textarea></label><button id="saveCfg" class="pri">حفظ</button>');
-    $('saveCfg').onclick=()=>{const c=parseConfig($('cfg').value);if(!c)return toast('الإعدادات ناقصة');localStorage.setItem(CFG,JSON.stringify(c));location.reload()};return null}
-  const[A,U,F]=await Promise.all(['app','auth','firestore'].map(n=>import(SDK+'firebase-'+n+'.js')));
-  const app=A.initializeApp(cfg),auth=U.getAuth(app),fs=F.initializeFirestore(app,{localCache:F.persistentLocalCache({tabManager:F.persistentMultipleTabManager()})});
-  const signOut=()=>U.signOut(auth).then(()=>location.reload());
-  await new Promise(ok=>U.onAuthStateChanged(auth,user=>{if(user)return ok();
-    gate('<h2>تسجيل الدخول</h2><label>البريد<input id="em" type="email" dir="ltr"></label><label>كلمة المرور<input id="pw" type="password" dir="ltr"></label><button id="login" class="pri">دخول</button> <button id="relink">تغيير الربط</button>');
-    $('login').onclick=()=>U.signInWithEmailAndPassword(auth,$('em').value.trim(),$('pw').value).catch(()=>toast('تعذر الدخول، تحقق من البيانات والإنترنت'));
-    $('relink').onclick=()=>{localStorage.removeItem(CFG);location.reload()}}));
-  $('main').innerHTML='';
-  const key='role-'+auth.currentUser.uid;let r=localStorage.getItem(key);
-  if(!r){try{await F.getDocFromServer(F.doc(fs,'adminOnly/check'));r='admin'}catch(e){if(e.code!=='permission-denied')throw e;
-      try{await F.getDocFromServer(F.doc(fs,'settings/main'));r='cashier'}catch(x){if(x.code!=='permission-denied')throw x;gate('<p class="bad">هذا الحساب غير مضاف في قواعد الأمان.</p><button id="out">خروج</button>');store={signOut};return null}}
-    localStorage.setItem(key,r)}
-  role=r;tab=admin()?'live':'new';dl={save:async({filename,data})=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([data]));a.download=filename;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),10000)}};
+  if(!cfg){gate('<h2>ربط التطبيق (مرة واحدة)</h2><label>رابط المشروع (Project URL)<input id="surl" dir="ltr"></label><label>المفتاح العام (publishable أو anon)<input id="skey" dir="ltr"></label><button id="saveCfg" class="pri">حفظ</button>');
+    $('saveCfg').onclick=()=>{const url=$('surl').value.trim().replace(/\/(rest\/v1)?\/?$/,''),key=$('skey').value.trim();
+      if(!/^https:\/\//.test(url)||!key)return toast('البيانات ناقصة');if(key.startsWith('sb_secret_'))return toast('هذا مفتاح سري، استخدم المفتاح العام');
+      localStorage.setItem(CFG,JSON.stringify({url,key}));location.reload()};return null}
+  if(!window.supabase){off('تعذر تحميل مكتبة Supabase. افتح التطبيق مرة واحدة وأنت متصل.');return null}
+  const sb=window.supabase.createClient(cfg.url,cfg.key),kv=idb();
+  const saved=()=>{try{return JSON.parse(localStorage.getItem('laundry-user'))}catch(e){return null}};
+  const signOut=async()=>{if((await kv.get('queue'))?.length)return toast('توجد عمليات لم تُرفع بعد، اتصل بالإنترنت أولاً');
+    await sb.auth.signOut({scope:'local'});localStorage.removeItem('laundry-user');await kv.set('cache',null);location.reload()};
+  const{data:{session}}=await sb.auth.getSession();
+  let me=saved();
+  if(!session&&!(me&&!navigator.onLine)){
+    gate('<h2>تسجيل الدخول</h2><label>البريد<input id="em" type="email" dir="ltr"></label><label>كلمة المرور<input id="pw" type="password" dir="ltr"></label><button id="login" class="pri">دخول</button>'+(window.SUPABASE?.url?'':' <button id="relink">تغيير الربط</button>'));
+    $('login').onclick=async()=>{const{error}=await sb.auth.signInWithPassword({email:$('em').value.trim(),password:$('pw').value});if(error)toast('تعذر الدخول، تحقق من البيانات والإنترنت');else location.reload()};
+    if($('relink'))$('relink').onclick=()=>{localStorage.removeItem(CFG);location.reload()};
+    return null}
+  if(session&&(!me||me.id!==session.user.id)){
+    const{data,error}=await sb.from('staff').select('role').maybeSingle();
+    if(error)throw error;
+    if(!data){gate('<p class="bad">هذا الحساب غير مضاف في جدول staff.</p><button id="other">خروج</button>');$('other').onclick=async()=>{await sb.auth.signOut({scope:'local'});location.reload()};return null}
+    if(me)await kv.set('cache',null);
+    me={id:session.user.id,role:data.role};localStorage.setItem('laundry-user',JSON.stringify(me));
+  }
+  role=me.role;tab=admin()?'live':'new';
+  dl={save:async({filename,data})=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([data]));a.download=filename;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),10000)}};
   $('who').innerHTML='<button id="out">خروج</button>';navigator.storage?.persist?.();
-  const fail=(p,v)=>mark(p,{...v,failed:true});
-  const col=c=>F.collection(fs,c),where=(c,f,op,v)=>F.query(col(c),F.where(f,op,v)),data=s=>s.docs.map(d=>d.data());
-  const s={signOut,
-    has:async p=>{try{return(await F.getDoc(F.doc(fs,p))).exists()}catch(e){return false}},
-    set:async(p,v,label)=>{const e={u:v.updatedAt,label};mark(p,e);
-      F.setDoc(F.doc(fs,p),v).then(()=>{if(outbox()[p]?.u===e.u)mark(p,null)},()=>fail(p,e))},
-    del:async p=>{F.deleteDoc(F.doc(fs,p)).catch(()=>toast('لم يتم الحذف'))},
-    history:async no=>{try{return data(await F.getDocs(where('orders','cno','==',no)))}catch(e){return null}},
-    all:async c=>data(await F.getDocs(col(c))),
+
+  const now=new Date(),today=new Date(now.getFullYear(),now.getMonth(),now.getDate()).getTime(),month=new Date(now.getFullYear(),now.getMonth(),1).getTime(),since=admin()?month:today;
+  const tables=TABLES.filter(t=>t!=='expenses'||admin());
+  let cache=(await kv.get('cache'))||{},queue=(await kv.get('queue'))||[],chain=Promise.resolve(),busy=false,again=false,timer;
+  const keep=()=>{chain=chain.then(()=>kv.set('cache',cache)).catch(()=>toast('تعذر الحفظ في الهاتف'));return chain};
+  const keepQ=()=>kv.set('queue',queue);
+  const show=t=>{const m={...(cache[t]||{})};for(const e of queue)if(e.t===t){if(e.del)delete m[e.id];else m[e.id]=e.data}apply(t,Object.values(m))};
+  const pending=()=>{if(!navigator.onLine||queue.length){$('warn').textContent=(navigator.onLine?'':'بدون إنترنت. ')+(queue.length?`بانتظار الرفع: ${queue.length}`:'تُحفظ البيانات في الهاتف');$('warn').className='mu'}else{$('warn').textContent='';}};
+
+  async function pages(make){const all=[];for(let from=0;;from+=1000){const{data,error}=await make().order('id').range(from,from+999);if(error)throw error;all.push(...data);if(data.length<1000)return all}}
+  const query=t=>()=>{let x=sb.from(t).select('id,data');
+    if(t==='orders')x=x.or(`live.eq.true,updated_ms.gte.${since}`);
+    if(t==='petty'||t==='closings')x=x.gte('at_ms',since);
+    if(t==='expenses')x=x.gte('at_ms',month);return x};
+
+  // send queued writes, oldest first
+  async function flush(){
+    if(busy){again=true;return}busy=true;
+    try{
+      while(queue.length&&navigator.onLine){
+        const e=queue[0];let error=null;
+        if(e.del){({error}=await sb.from(e.t).delete().eq('id',e.id))}
+        else{
+          let r=await sb.from(e.t).update({data:e.data}).eq('id',e.id).select('id');
+          error=r.error;
+          if(!error&&!r.data.length){({error}=await sb.from(e.t).insert({id:e.id,data:e.data}));
+            if(error?.code==='23505'){const c=await sb.from(e.t).select('data').eq('id',e.id).maybeSingle();if(c.data?.data?.updatedAt===e.data.updatedAt)error=null}}
+        }
+        if(error){
+          // no code, or an expired login: keep it and retry later
+          if(!error.code||error.code.startsWith('PGRST3'))break;
+          if(!e.del)mark(e.t+'/'+e.id,{u:e.data.updatedAt,label:e.label,failed:true});
+          toast('رفض الخادم عملية: '+error.message);
+        }else if(!e.del){(cache[e.t]??={})[e.id]=e.data}else delete cache[e.t]?.[e.id];
+        queue.shift();await keepQ();await keep();
+        if(error)show(e.t);
+      }
+    }catch(e){console.error(e)}
+    busy=false;pending();if(again){again=false;flush()}
+  }
+  async function pull(){
+    if(!navigator.onLine)return;
+    await flush();
+    const res=await Promise.all(tables.map(t=>pages(query(t))));
+    tables.forEach((t,i)=>{cache[t]=Object.fromEntries(res[i].map(r=>[r.id,r.data]));show(t)});
+    await keep();ready=true;refresh();pending();
+  }
+  const soon=()=>{clearTimeout(timer);timer=setTimeout(()=>{show('orders');refresh()},200)};
+  const enqueue=async e=>{queue.push(e);await keepQ();flush()};
+
+  return {
+    signOut,
+    has:async p=>{const[t,id]=p.split('/');if(cache[t]?.[id]||queue.some(e=>e.t===t&&e.id===id))return true;
+      if(!navigator.onLine)return false;const{data}=await sb.from(t).select('id').eq('id',id).maybeSingle();return!!data},
+    set:async(p,v,label)=>{const[t,id]=p.split('/');await enqueue({t,id,data:v,label})},
+    del:async p=>{const[t,id]=p.split('/');delete cache[t]?.[id];await enqueue({t,id,del:true})},
+    history:async no=>{if(!navigator.onLine)return null;const{data,error}=await sb.from('orders').select('data').eq('cno',no).order('at_ms',{ascending:false}).limit(500);return error?null:data.map(r=>r.data)},
+    all:async t=>navigator.onLine?(await pages(()=>sb.from(t).select('id,data'))).map(r=>r.data):Promise.reject(new Error('offline')),
+    start:async()=>{
+      const have=tables.some(t=>Object.keys(cache[t]||{}).length)||queue.length;
+      if(have){tables.forEach(show);ready=true;render();pending()}
+      try{await pull()}catch(e){console.error(e);if(!have)off('تعذر تحميل البيانات. تأكد من تشغيل ملف supabase.sql ومن الإنترنت.')}
+      if(!ready&&!navigator.onLine)off('أول تشغيل يحتاج إلى إنترنت.');
+      if(ready&&!screen)render();
+      const ch=sb.channel('laundry');
+      for(const t of tables)ch.on('postgres_changes',{event:'*',schema:'public',table:t},m=>{
+        if(m.eventType==='DELETE')delete cache[t]?.[m.old.id];else(cache[t]??={})[m.new.id]=m.new.data;
+        show(t);keep();clearTimeout(timer);timer=setTimeout(refresh,200)});
+      ch.subscribe();
+      addEventListener('online',()=>pull().catch(console.error));
+      addEventListener('offline',pending);
+      addEventListener('visibilitychange',()=>{if(document.hidden)return;if(day(Date.now())!==day(today)&&!draft.items.length)return location.reload();pull().catch(console.error)});
+      setInterval(()=>{if(queue.length)flush()},15000);
+    }
   };
-  // saves left unconfirmed by an earlier session
-  const left=Object.entries(outbox()).filter(([,v])=>!v.failed);
-  F.waitForPendingWrites(fs).then(async()=>{for(const[p,v]of left){try{const d=await F.getDocFromServer(F.doc(fs,p));if(!d.exists()||(d.data().updatedAt||0)<v.u)fail(p,v);else mark(p,null)}catch(e){}}});
-  s.start=async()=>{
-    const now=new Date(),today=new Date(now.getFullYear(),now.getMonth(),now.getDate()).getTime(),month=new Date(now.getFullYear(),now.getMonth(),1).getTime(),since=admin()?month:today;
-    if(admin()&&navigator.onLine&&!localStorage.getItem('laundry-upgraded')){ // records from older versions
-      for(const d of(await F.getDocs(col('orders'))).docs){const o=d.data();if(o.updatedAt===undefined){const x=norm(o);await F.setDoc(d.ref,{...x,updatedAt:o.at,live:isOpen(x)||rest(x)>0})}}
-      localStorage.setItem('laundry-upgraded','1')}
-    const part={},src={settings:[col('settings')],offers:[col('offers')],customers:[col('customers')],
-      orders:[where('orders','live','==',true),where('orders','updatedAt','>=',since)],petty:[where('petty','at','>=',since)],closings:[where('closings','at','>=',since)]};
-    if(admin())src.expenses=[where('expenses','at','>=',month)];
-    for(const[c,qs]of Object.entries(src))qs.forEach((query,i)=>F.onSnapshot(query,{includeMetadataChanges:true},x=>{
-      if(x.metadata.fromCache&&!x.docs.length&&navigator.onLine)return;
-      (part[c]??=[])[i]=data(x);
-      if(part[c].filter(Boolean).length<qs.length)return;
-      const m=new Map();part[c].flat().forEach((d,k)=>{const id=d.id||d.no||k,old=m.get(id);if(!old||(d.updatedAt||0)>=(old.updatedAt||0))m.set(id,d)});
-      apply(c,[...m.values()]);done(c,Object.keys(src).length)},
-      e=>off(e.code==='permission-denied'?'لا توجد صلاحية. تأكد من قواعد الأمان.':'تعذر تحميل البيانات.')));
-    // a new day needs new queries
-    addEventListener('visibilitychange',()=>{if(!document.hidden&&day(Date.now())!==day(today)&&!draft.items.length)location.reload()});
-  };
-  return s;
 }
+
 (async()=>{
   failures();
-  try{store=await(PREVIEW?previewStore():cloudStore());if(!store?.start)return;render();await store.start()}
+  try{store=await cloudStore();if(!store?.start)return;render();await store.start()}
   catch(e){console.error(e);off('تعذر الاتصال، تحقق من الإنترنت ثم أعد فتح التطبيق.')}
 })();
 </script>
